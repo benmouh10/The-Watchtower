@@ -69,6 +69,13 @@ class ManualBlockRequest(BaseModel):
     reason: Optional[str] = Field(default=None, max_length=255)
 
 
+class WhitelistRequest(BaseModel):
+    """Operator allow-list entry: never enforce a block on this identity."""
+
+    ip: str = Field(..., min_length=1, max_length=45)
+    note: Optional[str] = Field(default=None, max_length=255)
+
+
 def _parse_uuid(raw: str, label: str):
     """Path segments are strings; a malformed id must not become a 500."""
     import uuid as _uuid
@@ -686,6 +693,8 @@ async def list_threat_blocks(
         except Exception:
             pass  # fail-open: flags stay False rather than 500ing the admin panel
 
+    whitelisted_ips = {entry["ip"] for entry in await tl.list_whitelist()}
+
     return {
         "count": len(rows),
         "blocks": [
@@ -696,7 +705,10 @@ async def list_threat_blocks(
                 "risk_score": round(b.risk_score, 4) if b.risk_score is not None else None,
                 "blocked_at": b.blocked_at.isoformat() if b.blocked_at else None,
                 "expires_at": b.expires_at.isoformat() if b.expires_at else None,
-                "active": active_flags.get(b.ip, False),
+                # A whitelisted identity is never enforced, even if a stale
+                # marker survived the allow-list write.
+                "active": active_flags.get(b.ip, False) and b.ip not in whitelisted_ips,
+                "whitelisted": b.ip in whitelisted_ips,
             }
             for b in rows
         ],
@@ -713,6 +725,14 @@ async def manual_threat_block(payload: ManualBlockRequest):
     """
     identity = _validate_ip(payload.ip)
     reason = payload.reason or "manual_block_by_admin"
+    if await tl.is_whitelisted(identity):
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"{identity} is whitelisted; remove it from the whitelist before "
+                "blocking it"
+            ),
+        )
     await tl.block_identity(identity, reason)
     await tl.persist_block(identity, reason, risk=1.0, source=BlockSource.MANUAL.value)
     return {
@@ -754,4 +774,75 @@ async def unblock_threat_ip(
         "cleared_enforcement": cleared_enforcement,
         "cleared_record": cleared_record,
     }
+
+
+@router.get("/threat/timeline", summary="Anomaly-score timeline (ADMIN)")
+async def threat_timeline(limit: int = Query(200, ge=1, le=1000)):
+    """
+    Recent score samples from the bounded Redis buffer, oldest first so the
+    chart can plot them directly. ``threshold`` is the live blocking cutoff, so
+    the UI never hardcodes 0.90.
+    """
+    samples = await tl.recent_scores(limit)
+    return {
+        "count": len(samples),
+        "threshold": settings.THREAT_LENS_RISK_THRESHOLD,
+        "samples": samples,
+    }
+
+
+@router.get("/threat/whitelist", summary="List the Threat Lens allow-list (ADMIN)")
+async def list_threat_whitelist():
+    """Operator-managed identities that are never blocked, newest first."""
+    entries = await tl.list_whitelist()
+    return {"count": len(entries), "whitelist": entries}
+
+
+@router.post(
+    "/threat/whitelist",
+    status_code=status.HTTP_201_CREATED,
+    summary="Allow-list an identity (ADMIN)",
+)
+async def add_threat_whitelist(payload: WhitelistRequest):
+    """
+    Trust an identity: the model may still flag it, but no 403 marker or audit
+    row is ever written. Adding also lifts any block already in force, so the
+    next request from that identity is admitted immediately.
+    """
+    identity = _validate_ip(payload.ip)
+    try:
+        entry = await tl.add_whitelist(identity, payload.note)
+    except Exception:
+        raise HTTPException(
+            status_code=503, detail="Threat Lens cache unavailable; whitelist unchanged"
+        )
+
+    cleared_enforcement = await tl.unblock_identity(identity)
+    cleared_record = await tl.delete_blocked_ip(identity)
+    return {
+        "message": "Whitelisted",
+        "ip": identity,
+        "added_at": entry["added_at"],
+        "note": entry["note"],
+        "cleared_enforcement": cleared_enforcement,
+        "cleared_record": cleared_record,
+    }
+
+
+@router.delete("/threat/whitelist/{ip}", summary="Remove an identity from the allow-list (ADMIN)")
+async def remove_threat_whitelist(ip: str = Path(...)):
+    """Return the identity to normal model enforcement. 404 if it was not listed."""
+    identity = _validate_ip(ip)
+    try:
+        removed = await tl.remove_whitelist(identity)
+    except Exception:
+        raise HTTPException(
+            status_code=503, detail="Threat Lens cache unavailable; whitelist unchanged"
+        )
+    if not removed:
+        raise HTTPException(
+            status_code=404, detail=f"{identity} is not whitelisted"
+        )
+    return {"message": "Removed from whitelist", "ip": identity, "removed": True}
+
 

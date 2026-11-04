@@ -128,6 +128,9 @@ def analyze_telemetry_task(payload: dict) -> dict:
         return {"skipped": True, "reason": "scoring_error", "identity": identity}
 
     if anomaly_hits < settings.THREAT_LENS_WINDOW_MIN_ANOMALIES:
+        _run_in_process_loop(
+            tl.record_score(identity, risk, path=event.path, method=event.method)
+        )
         return {
             "identity": identity,
             "risk": risk,
@@ -140,6 +143,9 @@ def analyze_telemetry_task(payload: dict) -> dict:
         # Local/dev peers are watched but never locked out: record the decision
         # on the feed without writing the 403 marker or the audit row.
         _run_in_process_loop(tl.block_identity(identity, reason, enforce=False))
+        _run_in_process_loop(
+            tl.record_score(identity, risk, path=event.path, method=event.method)
+        )
         return {
             "identity": identity,
             "risk": risk,
@@ -150,8 +156,30 @@ def analyze_telemetry_task(payload: dict) -> dict:
             "note": "private_peer_skipped",
         }
 
+    if _run_in_process_loop(tl.is_whitelisted(identity)):
+        # Operator trust overrides the model: no marker, no audit row, but the
+        # decision is still visible on the feed (prefixed by block_identity).
+        _run_in_process_loop(tl.block_identity(identity, reason, enforce=False))
+        _run_in_process_loop(
+            tl.record_score(identity, risk, path=event.path, method=event.method)
+        )
+        return {
+            "identity": identity,
+            "risk": risk,
+            "anomalous": anomalous,
+            "anomaly_hits": anomaly_hits,
+            "blocked": False,
+            "reason": reason,
+            "note": "whitelisted_skipped",
+        }
+
     _run_in_process_loop(tl.block_identity(identity, reason))
     _run_in_process_loop(tl.persist_block(identity, reason, risk))
+    _run_in_process_loop(
+        tl.record_score(
+            identity, risk, path=event.path, method=event.method, blocked=True
+        )
+    )
     return {
         "identity": identity,
         "risk": risk,

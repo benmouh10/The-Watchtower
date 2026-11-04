@@ -13,6 +13,7 @@ missing block marker (or a Redis blip) must mean "allow through".
 from __future__ import annotations
 
 import ipaddress
+import json
 import logging
 import time
 from datetime import datetime, timedelta, timezone
@@ -161,10 +162,20 @@ async def enqueue_telemetry(event: TelemetryEvent) -> bool:
 
 
 async def is_identity_blocked(identity: str) -> bool:
-    """Whether a block marker exists for this identity. Fail-open: False on error."""
+    """Whether a block marker exists for this identity. Fail-open: False on error.
+
+    A whitelisted identity is never blocked, even if a marker survived (e.g. it
+    was added to the allow-list after the block). The marker is checked first so
+    normal traffic costs exactly one Redis GET.
+    """
     try:
         client = await cache_service._get_client()
-        return bool(await client.get(f"{settings.THREAT_LENS_BLOCKLIST_KEY_PREFIX}:{identity}"))
+        marked = await client.get(
+            f"{settings.THREAT_LENS_BLOCKLIST_KEY_PREFIX}:{identity}"
+        )
+        if not marked:
+            return False
+        return not await is_whitelisted(identity)
     except Exception:
         return False
 
@@ -175,11 +186,17 @@ async def block_identity(identity: str, reason: str, enforce: bool = True) -> No
     Used by the threat worker after a window trips the anomaly count. With
     ``enforce=False`` the decision is recorded on the feed (visible to ops) but
     no 403 marker is written — used to observe private/dev peers without ever
-    locking them out. Errors are swallowed: the in-memory/db side of a block
-    decision must not crash the task.
+    locking them out. A whitelisted identity is downgraded to watch-only and its
+    feed reason is prefixed with ``whitelisted:`` so ops can see why nothing was
+    enforced. Errors are swallowed: the in-memory/db side of a block decision
+    must not crash the task.
     """
     try:
         client = await cache_service._get_client()
+        whitelisted = await is_whitelisted(identity)
+        if whitelisted:
+            enforce = False
+            reason = f"whitelisted:{reason}"
         if enforce:
             marker_key = f"{settings.THREAT_LENS_BLOCKLIST_KEY_PREFIX}:{identity}"
             await client.set(
@@ -189,10 +206,16 @@ async def block_identity(identity: str, reason: str, enforce: bool = True) -> No
             )
         await client.lpush(
             settings.THREAT_LENS_BLOCKS_FEED_KEY,
-            f"{int(time.time())}|{identity}|{reason}",
+            f"{int(time.time())}|{identity}|{reason}|{1 if enforce else 0}",
+        )
+        await client.ltrim(
+            settings.THREAT_LENS_BLOCKS_FEED_KEY,
+            0,
+            max(0, settings.THREAT_LENS_BLOCKS_FEED_SIZE - 1),
         )
     except Exception:
         pass
+
 
 
 async def unblock_identity(identity: str) -> bool:
@@ -281,7 +304,13 @@ async def delete_blocked_ip(identity: str) -> bool:
 
 
 async def recent_blocks(limit: int = 50) -> list[dict]:
-    """Most recent block feed entries, newest first. Fail-open: empty list."""
+    """Most recent block feed entries, newest first. Fail-open: empty list.
+
+    Each entry carries ``enforced`` so the dashboard can distinguish a real 403
+    from a watch-only decision (private peers, whitelisted identities). Entries
+    written before the flag existed (``ts|ip|reason``) are inferred: private
+    peers were always watch-only, everything else was enforced.
+    """
     try:
         client = await cache_service._get_client()
         raw = await client.lrange(settings.THREAT_LENS_BLOCKS_FEED_KEY, 0, max(0, limit - 1))
@@ -291,9 +320,153 @@ async def recent_blocks(limit: int = 50) -> list[dict]:
     entries = []
     for item in raw or []:
         parts = str(item).split("|", 2)
-        if len(parts) == 3:
-            entries.append({"ts": parts[0], "ip": parts[1], "reason": parts[2]})
+        if len(parts) != 3:
+            continue
+        ts, identity, rest = parts
+        reason, _, flag = rest.partition("|")
+        if flag in {"0", "1"}:
+            enforced = flag == "1"
+        else:
+            # Legacy three-field entry (reason may itself contain a pipe).
+            reason = rest
+            enforced = not is_private_identity(identity)
+        entries.append(
+            {
+                "ts": _unix_seconds(ts),
+                "ts_iso": _iso_from_unix(ts),
+                "ip": identity,
+                "reason": reason,
+                "enforced": enforced,
+                "whitelisted": reason.startswith("whitelisted:"),
+            }
+        )
     return entries
+
+
+def _unix_seconds(raw: str) -> int:
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _iso_from_unix(raw: str) -> Optional[str]:
+    seconds = _unix_seconds(raw)
+    if not seconds:
+        return None
+    return datetime.fromtimestamp(seconds, tz=timezone.utc).isoformat()
+
+
+async def record_score(
+    identity: str,
+    risk: float,
+    *,
+    path: str = "",
+    method: str = "",
+    blocked: bool = False,
+) -> None:
+    """Append one score sample to the bounded timeline buffer. Fail-open.
+
+    The buffer is a Redis list trimmed to THREAT_LENS_SCORES_BUFFER_SIZE: cheap,
+    migration-free, and disposable. Losing it costs an admin chart, never an
+    enforcement decision.
+    """
+    try:
+        client = await cache_service._get_client()
+        sample = {
+            "ts": int(time.time()),
+            "ip": identity,
+            "risk": round(float(risk), 4),
+            "path": path,
+            "method": method,
+            "blocked": bool(blocked),
+        }
+        await client.lpush(settings.THREAT_LENS_SCORES_KEY, json.dumps(sample))
+        await client.ltrim(
+            settings.THREAT_LENS_SCORES_KEY,
+            0,
+            max(0, settings.THREAT_LENS_SCORES_BUFFER_SIZE - 1),
+        )
+    except Exception:
+        pass
+
+
+async def recent_scores(limit: int = 200) -> list[dict]:
+    """Recent score samples, oldest first (chart order). Fail-open: empty list."""
+    try:
+        client = await cache_service._get_client()
+        raw = await client.lrange(
+            settings.THREAT_LENS_SCORES_KEY, 0, max(0, limit - 1)
+        )
+    except Exception:
+        return []
+
+    samples = []
+    for item in raw or []:
+        try:
+            sample = json.loads(item)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(sample, dict):
+            samples.append(sample)
+    samples.reverse()
+    return samples
+
+
+async def is_whitelisted(identity: str) -> bool:
+    """Whether this identity is on the operator allow-list. Fail-open: False."""
+    try:
+        client = await cache_service._get_client()
+        return bool(
+            await client.hexists(settings.THREAT_LENS_WHITELIST_KEY, identity)
+        )
+    except Exception:
+        return False
+
+
+async def add_whitelist(identity: str, note: Optional[str] = None) -> dict:
+    """Allow-list an identity. Raises if Redis is unavailable (admin must know)."""
+    entry = {
+        "ip": identity,
+        "added_at": int(time.time()),
+        "note": note or "",
+    }
+    client = await cache_service._get_client()
+    await client.hset(
+        settings.THREAT_LENS_WHITELIST_KEY, identity, json.dumps(entry)
+    )
+    return entry
+
+
+async def remove_whitelist(identity: str) -> bool:
+    """Drop an identity from the allow-list. Raises on Redis error."""
+    client = await cache_service._get_client()
+    return bool(await client.hdel(settings.THREAT_LENS_WHITELIST_KEY, identity))
+
+
+async def list_whitelist() -> list[dict]:
+    """Allow-list entries, newest first. Fail-open: empty list."""
+    try:
+        client = await cache_service._get_client()
+        raw = await client.hgetall(settings.THREAT_LENS_WHITELIST_KEY)
+    except Exception:
+        return []
+
+    entries = []
+    for identity, payload in (raw or {}).items():
+        try:
+            entry = json.loads(payload)
+        except (TypeError, ValueError):
+            entry = {"ip": identity, "added_at": 0, "note": ""}
+        if not isinstance(entry, dict):
+            entry = {"ip": identity, "added_at": 0, "note": ""}
+        entry.setdefault("ip", identity)
+        entry.setdefault("added_at", 0)
+        entry.setdefault("note", "")
+        entries.append(entry)
+    entries.sort(key=lambda e: e.get("added_at") or 0, reverse=True)
+    return entries
+
 
 
 def window_key(identity: str, now: int, window_seconds: int) -> str:

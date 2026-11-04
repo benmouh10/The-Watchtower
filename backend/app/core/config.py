@@ -65,7 +65,18 @@ class Settings(BaseSettings):
     # monitoring can tail to see recent decisions.
     THREAT_LENS_BLOCKLIST_KEY_PREFIX: str = "threat:blocked"
     THREAT_LENS_BLOCKS_FEED_KEY: str = "threat:blocks"
+    # Bound the operator feed so noisy watch-only peers cannot grow Redis
+    # without limit (or push a real block off the dashboard).
+    THREAT_LENS_BLOCKS_FEED_SIZE: int = 500
     THREAT_LENS_BLOCK_TTL_SECONDS: int = 3600
+    # Bounded ring buffer of score samples (newest at the head) powering the
+    # admin timeline chart. Redis-only on purpose: no migration, and losing it
+    # costs a chart, never an enforcement decision.
+    THREAT_LENS_SCORES_KEY: str = "threat:scores"
+    THREAT_LENS_SCORES_BUFFER_SIZE: int = 1000
+    # Operator-managed allow-list: identities that are never blocked, even when
+    # the model flags them. A Redis hash keyed by IP, value = JSON metadata.
+    THREAT_LENS_WHITELIST_KEY: str = "threat:whitelist"
     # A request whose anomaly risk (0..1, the percentile of the normal fit) lands
     # at or above this counts toward a blocking window. 0.90 is the synthetic
     # calibration tail; a genuine user's traffic sits far below it.
