@@ -41,6 +41,7 @@ const Map = dynamic(() => import("../../components/Map"), { ssr: false });
 // API Client configuration
 const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 import WatchtowerLogo from "../../components/WatchtowerLogo";
+import ThreatIntelligencePanel from "../../components/admin/ThreatIntelligencePanel";
 
 
 interface HealthState {
@@ -1023,9 +1024,16 @@ export default function AdminDashboardPage() {
           )}
         </section>
 
+        {/* 7. THREAT INTELLIGENCE (SPRINT 2) */}
+        <ThreatIntelligencePanel
+          token={token}
+          apiBaseUrl={API_BASE_URL}
+          onUnauthorized={handleLogout}
+        />
+
       </div>
 
-      {/* 7. EVENT DETAILS SLIDE OVER GLASS PANEL */}
+      {/* 8. EVENT DETAILS SLIDE OVER GLASS PANEL */}
       {selectedEvent && (
         <div className="fixed inset-y-0 right-0 w-full sm:w-[450px] glass-dossier shadow-2xl z-50 transition-all duration-300 p-6 flex flex-col justify-between border-l border-indigo-950/80">
           <div>
@@ -1093,7 +1101,7 @@ export default function AdminDashboardPage() {
         </div>
       )}
 
-      {/* 8. FULL-SCREEN SKELETON SYNTHESIS OVERLAY */}
+      {/* 9. FULL-SCREEN SKELETON SYNTHESIS OVERLAY */}
       {triggerStatus.running && (
         <div className="fixed inset-0 bg-[#030712] z-[10000] flex flex-col antialiased relative overflow-hidden">
           {/* Animated Sweeping Scanning Line */}
@@ -1161,7 +1169,7 @@ export default function AdminDashboardPage() {
         </div>
       )}
 
-      {/* 9. CREATE ACCOUNT MODAL */}
+      {/* 10. CREATE ACCOUNT MODAL */}
       {showCreateUser && (
         <div className="fixed inset-0 z-[9000] flex items-center justify-center bg-black/70 backdrop-blur-sm p-4">
           <div className="w-full max-w-md glass-panel rounded-2xl border border-indigo-950/60 shadow-2xl p-6 relative">
