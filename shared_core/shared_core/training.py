@@ -93,6 +93,11 @@ def _normal_event(rng: np.random.Generator) -> TelemetryEvent:
 def _attack_event(rng: np.random.Generator) -> TelemetryEvent:
     """Hand-branded attack shapes; each returns a clearly out-of-distribution row."""
     profile = int(rng.integers(0, 6))
+    return _attack_event_for_profile(rng, profile)
+
+
+def _attack_event_for_profile(rng: np.random.Generator, profile: int) -> TelemetryEvent:
+    """Build one attack sample for an already drawn profile index."""
     ip = "{}.{}.{}.{}".format(*(int(rng.integers(180, 224)) for _ in range(4)))
     if profile == 0:    # credential stuffing: fast, no auth, on /api/auth/login
         return TelemetryEvent(
@@ -178,6 +183,60 @@ def build_synthetic_traffic(
     return _build(n_normal, _normal_event), _build(n_attack, _attack_event)
 
 
+def build_synthetic_traffic_with_profiles(
+    n_normal: int = 6000,
+    n_attack: int = 3000,
+    seed: int = 7,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Same draw as ``build_synthetic_traffic`` plus each attack's profile id.
+
+    The RNG is consumed in the exact same order (all normal events, then all
+    attack events), so ``X_normal`` and ``X_attack`` here are bit-identical to
+    the two-population builder. Only the profile index is additional.
+    """
+    rng = np.random.default_rng(seed)
+    X_normal = np.stack([extract_feature_vector(_normal_event(rng)) for _ in range(n_normal)])
+    rows: list[np.ndarray] = []
+    profiles: list[int] = []
+    for _ in range(n_attack):
+        profile = int(rng.integers(0, 6))
+        rows.append(extract_feature_vector(_attack_event_for_profile(rng, profile)))
+        profiles.append(profile)
+    return X_normal, np.stack(rows), np.asarray(profiles, dtype=np.int64)
+
+
+def build_normal_traffic(n: int, seed: int) -> np.ndarray:
+    """Normal-only population with an independent RNG stream.
+
+    Used to export a reproducible dataset and, more importantly, to build a
+    *held-out* normal set: calibration scores and the false-positive-rate
+    measurement must not come from the same rows.
+    """
+    rng = np.random.default_rng(seed)
+    return np.stack([extract_feature_vector(_normal_event(rng)) for _ in range(n)])
+
+
+def build_attack_traffic(
+    n: int, seed: int, with_profiles: bool = False
+) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
+    """Attack-only population with an independent RNG stream.
+
+    With ``with_profiles=True`` also returns the attack profile index of each
+    row (0..5), which makes the exported test set analysable per attack shape.
+    """
+    rng = np.random.default_rng(seed)
+    rows: list[np.ndarray] = []
+    profiles: list[int] = []
+    for _ in range(n):
+        profile = int(rng.integers(0, 6))
+        rows.append(extract_feature_vector(_attack_event_for_profile(rng, profile)))
+        profiles.append(profile)
+    X = np.stack(rows)
+    if with_profiles:
+        return X, np.asarray(profiles, dtype=np.int64)
+    return X
+
+
 def evaluate(
     detector: AnomalyDetector,
     X_normal: np.ndarray,
@@ -200,7 +259,7 @@ def evaluate(
         "n_normal": int(len(X_normal)),
         "n_attack": int(len(X_attack)),
         "threshold": float(threshold),
-        "mode_of_attack_risk": float(np.median(attack_risk)),
+        "median_attack_risk": float(np.median(attack_risk)),
     }
 
 
@@ -211,11 +270,12 @@ def train_and_persist(
     seed: int = 7,
     threshold: float = DEFAULT_THRESHOLD,
 ) -> AnomalyDetector:
-    """Fit on SYNTHETIC NORMAL traffic only, then validate against attacks.
+    """Fit on SYNTHETIC NORMAL traffic only and persist the artifact.
 
-    Returns the detector; validation metrics are printed, not asserted, so an
-    operator sees recall at the configured per-request budget without the
-    trainer ever failing on regressions in synthetic data.
+    Returns the detector. Validation metrics are reported by the CLI (`main`);
+    this helper deliberately does not assert on them, so an operator can see
+    recall at the configured per-request budget without the trainer failing on
+    regressions in synthetic data.
     """
     X_normal, X_attack = build_synthetic_traffic(
         n_normal=n_normal, n_attack=n_attack, seed=seed
@@ -252,7 +312,7 @@ def main(argv: list[str] | None = None) -> int:
         "threshold",
         "recall",
         "false_positive_rate",
-        "mode_of_attack_risk",
+        "median_attack_risk",
     ):
         print(f"{key} = {metrics[key]}")
     return 0
