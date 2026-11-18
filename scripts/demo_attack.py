@@ -19,7 +19,7 @@ and click **Unblock** there. Pass ``--unblock`` to release it from the script.
 Usage:
     python scripts/demo_attack.py
     python scripts/demo_attack.py --attack-ip 203.0.113.42
-    python scripts/demo_attack.py --unblock --rounds 2
+    python scripts/demo_attack.py --unblock
 
 Requires httpx (already used by scripts/validate_threat_lens_e2e.py).
 """
