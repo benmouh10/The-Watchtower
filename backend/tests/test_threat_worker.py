@@ -1,7 +1,11 @@
 """Hermetic tests for the Threat Lens scoring worker task."""
+import weakref
+
 import pytest
+from celery.signals import worker_ready
 
 from app.core.config import settings
+from app.worker import celery_app as celery_mod  # registers the worker_ready hook
 from app.services import threat_lens as tl
 from app.worker import threat_tasks
 from app.worker.threat_tasks import analyze_telemetry_task
@@ -231,3 +235,40 @@ class TestPersistBlock:
         assert len(session.executed) == 1
         assert session.commits == 1
         assert "INSERT INTO blocked_ips" in str(session.executed[0])
+
+
+class TestStartupWarm:
+    """The artifact is deserialized at worker boot, not on the first request."""
+
+    @staticmethod
+    def _receiver_functions(signal):
+        functions = []
+        for _, receiver in signal.receivers:
+            target = receiver() if isinstance(receiver, weakref.ReferenceType) else receiver
+            if target is not None:
+                functions.append(target)
+        return functions
+
+    def test_handler_is_connected_to_worker_ready(self):
+        assert celery_mod._warm_threat_lens_detector in self._receiver_functions(worker_ready)
+
+    def test_startup_loads_model_without_a_telemetry_event(self, trained_model):
+        # trained_model resets threat_tasks._detector to None, mirroring a fresh
+        # process. No analyze_telemetry_task call happens before the warm hook.
+        assert threat_tasks._detector is None
+
+        celery_mod._warm_threat_lens_detector()
+
+        assert threat_tasks._detector is not None
+        assert threat_tasks._detector.is_loaded is True
+
+    def test_startup_missing_model_does_not_crash_the_worker(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(settings, "THREAT_LENS_MODEL_PATH", str(tmp_path / "missing.joblib"))
+        monkeypatch.setattr(threat_tasks, "_detector", None)
+
+        # Fail-open: the signal handler swallows the load error so a missing or
+        # late-mounted artifact never prevents the worker from starting.
+        celery_mod._warm_threat_lens_detector()
+
+        assert threat_tasks._detector is not None
+        assert threat_tasks._detector.is_loaded is False

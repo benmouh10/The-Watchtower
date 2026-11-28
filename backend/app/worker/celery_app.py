@@ -14,10 +14,15 @@ Beat drives these cadences:
   - weekly deep dive → NEWSLETTER_WEEKLY_DAY at NEWSLETTER_WEEKLY_HOUR_UTC
   - push briefing  → every day at PUSH_DAILY_BRIEFING_HOUR_UTC
 """
+import logging
+
 from celery import Celery
+from celery.signals import worker_ready
 from celery.schedules import crontab
 
 from app.core.config import settings
+
+logger = logging.getLogger(__name__)
 
 celery_app = Celery(
     "globelens",
@@ -84,3 +89,27 @@ celery_app.conf.beat_schedule = {
 # telemetry message dies with a KeyError at the consumer.
 celery_app.autodiscover_tasks(["app.worker"])
 import app.worker.threat_tasks  # noqa: E402  (registers analyze_telemetry_task and threat.analyze)
+
+
+@worker_ready.connect
+def _warm_threat_lens_detector(sender=None, **kwargs):
+    """Deserialize the Threat Lens model once, when the worker boots.
+
+    Without this hook the first telemetry message pays the joblib load latency
+    and the documented "loaded once at startup" contract only holds by accident
+    (i.e. after the first event). The self-healing retry in ``_get_detector``
+    still covers a missing or late-mounted artifact, so warming here never
+    turns a boot into a crash: the worker stays fail-open either way.
+    """
+    try:
+        # Imported lazily: threat_tasks imports celery_app at module level, so a
+        # top-level import here would be circular. By signal time it is loaded.
+        from app.worker.threat_tasks import _get_detector
+
+        detector = _get_detector()
+        logger.info(
+            "Threat Lens detector warmed at startup (loaded=%s)",
+            detector.is_loaded,
+        )
+    except Exception:
+        logger.exception("Threat Lens startup warm failed; lazy retry will cover it")

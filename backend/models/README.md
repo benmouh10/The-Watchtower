@@ -31,12 +31,14 @@ risk = detector.score_risk(feature_vector_15)   # float in [0, 1]
 The path comes from `settings.THREAT_LENS_MODEL_PATH`
 (default `/app/models/threat_lens.joblib`). The Celery worker caches a single
 `AnomalyDetector` per process in `app.worker.threat_tasks._get_detector()`: the
-joblib is deserialized once on first use and reused for every telemetry task, so
-there is no per-request disk read or model fitting. Loading is intentionally
-lazy (rather than eager at process boot) so a container that starts before the
-volume is populated can recover on a later call. If the artifact cannot be
-loaded, scoring is skipped with `reason=model_unavailable` and traffic keeps
-flowing (fail-open).
+joblib is deserialized once and reused for every telemetry task, so there is no
+per-request disk read or model fitting. Deserialization happens **once at worker
+startup**, via the `worker_ready` signal handler in `app.worker.celery_app`, so
+the first telemetry message does not pay the load latency. `_get_detector()`
+keeps a self-healing lazy retry: a container that starts before the volume is
+populated (or whose warm failed) recovers on a later call instead of locking the
+process into an unloaded state. If the artifact still cannot be loaded, scoring
+is skipped with `reason=model_unavailable` and traffic keeps flowing (fail-open).
 
 The decision policy is **not** part of the artifact: the risk threshold and the
 sliding window are read from settings by the worker. Changing them never
