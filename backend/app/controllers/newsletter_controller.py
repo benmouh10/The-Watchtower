@@ -11,23 +11,23 @@ Subscription is anonymous: the caller only needs an email, so the confirm and
 unsubscribe endpoints authenticate by opaque token rather than a session. The
 two dispatch/admin endpoints are guarded by require_admin — send-digest sends
 real mail to the whole list, so it must never be callable anonymously.
+
+Persistence and the subscription state machine live in
+``app.services.newsletter_service``.
 """
 import logging
-import secrets
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, EmailStr, field_validator
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.controllers.admin_controller import require_admin
 from app.core.database import get_db
-from app.entities.models import NewsletterSubscriber, User
-from app.services.email_service import EmailDeliveryError
-from app.services.newsletter_service import send_confirmation_email, send_digest
+from app.entities.models import User
+from app.services import newsletter_service
 
 logger = logging.getLogger(__name__)
 
@@ -85,10 +85,6 @@ class SubscriberListResponse(BaseModel):
 
 
 # ── Helpers ────────────────────────────────────────────────────────────────────
-def _new_token() -> str:
-    return secrets.token_urlsafe(32)
-
-
 def _render_message_page(title: str, body: str, ok: bool = True) -> HTMLResponse:
     accent = "#5eead4" if ok else "#f43f5e"
     html = f"""<!doctype html><html><head><meta charset="utf-8">
@@ -129,55 +125,13 @@ async def subscribe_newsletter(
     is unique.
     """
     email = req.email.strip().lower()
-    subscriber = (
-        await db.execute(
-            select(NewsletterSubscriber).where(NewsletterSubscriber.email == email)
-        )
-    ).scalar_one_or_none()
-
-    already_confirmed = bool(
-        subscriber and subscriber.is_confirmed and subscriber.is_active
+    subscriber, already_confirmed, sent = await newsletter_service.subscribe(
+        db, email, req.interests, req.frequency
     )
-
-    if subscriber is None:
-        subscriber = NewsletterSubscriber(
-            email=email,
-            frequency=req.frequency,
-            interests=req.interests,
-            is_active=True,
-            is_confirmed=False,
-            confirm_token=_new_token(),
-            unsubscribe_token=_new_token(),
-        )
-        db.add(subscriber)
-    else:
-        # Refresh preferences; a previously unsubscribed address is re-armed and
-        # must confirm again (new token).
-        subscriber.frequency = req.frequency
-        subscriber.interests = req.interests
-        if not already_confirmed:
-            subscriber.is_active = True
-            subscriber.is_confirmed = False
-            subscriber.unsubscribed_at = None
-            subscriber.confirm_token = _new_token()
-
-    await db.flush()
-
-    confirmation_email_sent = False
-    if not already_confirmed:
-        try:
-            await send_confirmation_email(subscriber)
-            confirmation_email_sent = True
-        except EmailDeliveryError as exc:
-            # The row is still valuable; the user can retry. Surface the mail
-            # failure instead of pretending the email went out.
-            logger.error("Confirmation email failed for %s: %s", email, exc)
-
-    await db.commit()
 
     if already_confirmed:
         message = "This address is already subscribed and confirmed."
-    elif confirmation_email_sent:
+    elif sent:
         message = "Check your inbox to confirm your subscription."
     else:
         message = (
@@ -189,7 +143,7 @@ async def subscribe_newsletter(
         email=email,
         frequency=subscriber.frequency,
         confirmed=subscriber.is_confirmed,
-        confirmation_email_sent=confirmation_email_sent,
+        confirmation_email_sent=sent,
         message=message,
     )
 
@@ -200,26 +154,13 @@ async def confirm_subscription(
     token: str = Query(..., description="Token from the confirmation email"),
     db: AsyncSession = Depends(get_db),
 ):
-    subscriber = (
-        await db.execute(
-            select(NewsletterSubscriber).where(
-                NewsletterSubscriber.confirm_token == token
-            )
-        )
-    ).scalar_one_or_none()
-
+    subscriber = await newsletter_service.confirm(db, token)
     if subscriber is None:
         return _render_message_page(
             "Invalid or expired link",
             "This confirmation link is not valid. You can subscribe again from the site.",
             ok=False,
         )
-
-    subscriber.is_confirmed = True
-    subscriber.is_active = True
-    subscriber.confirmed_at = datetime.now(timezone.utc)
-    subscriber.confirm_token = None
-    await db.commit()
 
     return _render_message_page(
         "Subscription confirmed",
@@ -234,24 +175,13 @@ async def unsubscribe(
     token: str = Query(..., description="Token from the email footer"),
     db: AsyncSession = Depends(get_db),
 ):
-    subscriber = (
-        await db.execute(
-            select(NewsletterSubscriber).where(
-                NewsletterSubscriber.unsubscribe_token == token
-            )
-        )
-    ).scalar_one_or_none()
-
+    subscriber = await newsletter_service.unsubscribe(db, token)
     if subscriber is None:
         return _render_message_page(
             "Invalid link",
             "This unsubscribe link is not valid.",
             ok=False,
         )
-
-    subscriber.is_active = False
-    subscriber.unsubscribed_at = datetime.now(timezone.utc)
-    await db.commit()
 
     return _render_message_page(
         "You are unsubscribed",
@@ -278,8 +208,7 @@ async def send_digest_now(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="frequency must be 'daily' or 'weekly'",
         )
-    result = await send_digest(db, frequency)
-    return DigestResponse(**result)
+    return DigestResponse(**await newsletter_service.send_digest(db, frequency))
 
 
 # ── Admin: list subscribers ────────────────────────────────────────────────────
@@ -292,15 +221,7 @@ async def list_subscribers(
     _admin: User = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
 ):
-    rows = list(
-        (
-            await db.execute(
-                select(NewsletterSubscriber).order_by(
-                    NewsletterSubscriber.created_at.desc()
-                )
-            )
-        ).scalars().all()
-    )
+    rows = await newsletter_service.list_subscribers(db)
     return SubscriberListResponse(
         total=len(rows),
         subscribers=[

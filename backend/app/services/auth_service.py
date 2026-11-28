@@ -8,6 +8,7 @@ from typing import Any, Dict, Optional
 import uuid
 
 from fastapi import HTTPException, status
+from sqlalchemy.ext.asyncio import AsyncSession
 import bcrypt
 from jose import jwt
 
@@ -31,6 +32,22 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
     hashed_bytes = hashed_password.encode("utf-8")
     return bcrypt.checkpw(plain_bytes, hashed_bytes)
 
+
+async def load_refresh_user(db: AsyncSession, user_uuid: uuid.UUID) -> User:
+    """A refresh must not resurrect a deleted or blocked account."""
+    user = await db.get(User, user_uuid)
+    if not user:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="User no longer exists",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    if user.is_blocked:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Account is blocked",
+        )
+    return user
 
 
 class AuthService:

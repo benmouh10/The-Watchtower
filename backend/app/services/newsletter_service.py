@@ -10,6 +10,7 @@ The service is transport-agnostic via email_service, and callable both from the
 admin endpoint (synchronous send) and from a Celery task (scheduled send).
 """
 import logging
+import secrets
 from datetime import datetime, timezone
 from typing import List, Optional, Sequence, Tuple
 
@@ -224,3 +225,108 @@ async def send_digest(db: AsyncSession, frequency: str) -> dict:
         "failed": failed,
         "skipped": skipped,
     }
+
+
+# ── Subscription lifecycle ────────────────────────────────────────────────────
+def _new_token() -> str:
+    return secrets.token_urlsafe(32)
+
+
+async def subscribe(
+    db: AsyncSession, email: str, interests: list[str], frequency: str
+) -> tuple[NewsletterSubscriber, bool, bool]:
+    """Create or re-arm a subscription; return (row, already_confirmed, mail_sent)."""
+    subscriber = (
+        await db.execute(
+            select(NewsletterSubscriber).where(NewsletterSubscriber.email == email)
+        )
+    ).scalar_one_or_none()
+
+    already_confirmed = bool(
+        subscriber and subscriber.is_confirmed and subscriber.is_active
+    )
+
+    if subscriber is None:
+        subscriber = NewsletterSubscriber(
+            email=email,
+            frequency=frequency,
+            interests=interests,
+            is_active=True,
+            is_confirmed=False,
+            confirm_token=_new_token(),
+            unsubscribe_token=_new_token(),
+        )
+        db.add(subscriber)
+    else:
+        # Refresh preferences; a previously unsubscribed address is re-armed and
+        # must confirm again (new token).
+        subscriber.frequency = frequency
+        subscriber.interests = interests
+        if not already_confirmed:
+            subscriber.is_active = True
+            subscriber.is_confirmed = False
+            subscriber.unsubscribed_at = None
+            subscriber.confirm_token = _new_token()
+
+    await db.flush()
+
+    confirmation_email_sent = False
+    if not already_confirmed:
+        try:
+            await send_confirmation_email(subscriber)
+            confirmation_email_sent = True
+        except EmailDeliveryError as exc:
+            # The row is still valuable; the user can retry. Surface the mail
+            # failure instead of pretending the email went out.
+            logger.error("Confirmation email failed for %s: %s", email, exc)
+
+    await db.commit()
+    return subscriber, already_confirmed, confirmation_email_sent
+
+
+async def confirm(db: AsyncSession, token: str) -> NewsletterSubscriber | None:
+    subscriber = (
+        await db.execute(
+            select(NewsletterSubscriber).where(
+                NewsletterSubscriber.confirm_token == token
+            )
+        )
+    ).scalar_one_or_none()
+    if subscriber is None:
+        return None
+
+    subscriber.is_confirmed = True
+    subscriber.is_active = True
+    subscriber.confirmed_at = datetime.now(timezone.utc)
+    subscriber.confirm_token = None
+    await db.commit()
+    return subscriber
+
+
+async def unsubscribe(db: AsyncSession, token: str) -> NewsletterSubscriber | None:
+    subscriber = (
+        await db.execute(
+            select(NewsletterSubscriber).where(
+                NewsletterSubscriber.unsubscribe_token == token
+            )
+        )
+    ).scalar_one_or_none()
+    if subscriber is None:
+        return None
+
+    subscriber.is_active = False
+    subscriber.unsubscribed_at = datetime.now(timezone.utc)
+    await db.commit()
+    return subscriber
+
+
+async def list_subscribers(db: AsyncSession) -> list[NewsletterSubscriber]:
+    return list(
+        (
+            await db.execute(
+                select(NewsletterSubscriber).order_by(
+                    NewsletterSubscriber.created_at.desc()
+                )
+            )
+        ).scalars().all()
+    )

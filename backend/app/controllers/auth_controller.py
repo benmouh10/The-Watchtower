@@ -23,7 +23,7 @@ from app.schemas.user import (
     TokenResponse
 )
 from app.services import audio_signing
-from app.services.auth_service import AuthService
+from app.services.auth_service import AuthService, load_refresh_user
 from app.services.cache_service import cache_service
 
 router = APIRouter()
@@ -343,18 +343,7 @@ async def refresh_token(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    user = await db.get(User, user_uuid)
-    if not user:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="User no longer exists",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-    if user.is_blocked:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Account is blocked",
-        )
+    user = await load_refresh_user(db, user_uuid)
 
     auth_service = AuthService(UserRepository(db))
     return TokenResponse(access_token=auth_service.create_access_token({"sub": str(user.id)}))

@@ -8,27 +8,20 @@ POST answered 201 "Comment posted" while storing nothing, GET always returned
 an empty list, and PUT/DELETE claimed edits and deletions that never happened.
 The Comment table already existed and the admin router already supported
 deleting a comment, so the feature was half-built rather than unimplemented.
+
+Persistence and domain rules live in ``app.services.comment_service``.
 """
 import uuid
 from typing import Optional
 
 from fastapi import APIRouter, Path, status, Depends, HTTPException
 from pydantic import BaseModel, field_validator
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
 
 from app.controllers.auth_controller import get_current_user, get_current_user_optional
 from app.core.database import get_db
-from app.entities.models import (
-    Article,
-    ArticleOrigin,
-    Comment,
-    Event,
-    PublicationStatus,
-    User,
-    UserRole,
-)
+from app.entities.models import Comment, User
+from app.services import comment_service
 
 router = APIRouter()
 
@@ -68,36 +61,6 @@ def _serialize(comment: Comment) -> dict:
     }
 
 
-def _is_admin(user: Optional[User]) -> bool:
-    if user is None:
-        return False
-    role = user.role.value if hasattr(user.role, "value") else user.role
-    return role == UserRole.ADMIN.value
-
-
-async def _load_commentable_article(
-    db: AsyncSession, article_uuid: uuid.UUID, current_user: Optional[User]
-) -> Article:
-    """Return the article if its discussion is open, else raise 404.
-
-    Draft newsroom pieces stay invisible to everyone but their author and
-    admins, exactly as they are on the article endpoint itself.
-    """
-    article = await db.get(Article, article_uuid)
-    if not article:
-        raise HTTPException(status_code=404, detail="Article not found")
-
-    is_draft = (
-        article.origin == ArticleOrigin.AUTHORED
-        and article.publication_status == PublicationStatus.DRAFT
-    )
-    if is_draft:
-        is_owner = current_user is not None and article.author_id == current_user.id
-        if not (is_owner or _is_admin(current_user)):
-            raise HTTPException(status_code=404, detail="Article not found")
-    return article
-
-
 @router.post(
     "/events/{event_id}/comments",
     status_code=status.HTTP_201_CREATED,
@@ -109,14 +72,9 @@ async def create_comment(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
-    event_uuid = _parse_uuid(event_id, "event")
-    if not await db.get(Event, event_uuid):
-        raise HTTPException(status_code=404, detail="Event not found")
-
-    comment = Comment(content=payload.content, event_id=event_uuid, user_id=current_user.id)
-    db.add(comment)
-    await db.commit()
-    await db.refresh(comment)
+    comment = await comment_service.create_event_comment(
+        db, _parse_uuid(event_id, "event"), payload.content, current_user
+    )
     return {**_serialize(comment), "author": current_user.name}
 
 
@@ -125,18 +83,14 @@ async def get_event_comments(
     event_id: str = Path(...),
     db: AsyncSession = Depends(get_db)
 ):
-    event_uuid = _parse_uuid(event_id, "event")
-    if not await db.get(Event, event_uuid):
-        raise HTTPException(status_code=404, detail="Event not found")
-
-    result = await db.execute(
-        select(Comment)
-        .where(Comment.event_id == event_uuid)
-        .options(selectinload(Comment.user))
-        .order_by(Comment.created_at.asc())
+    comments = await comment_service.list_event_comments(
+        db, _parse_uuid(event_id, "event")
     )
-    comments = result.scalars().all()
-    return {"event_id": event_id, "comments": [_serialize(c) for c in comments], "total": len(comments)}
+    return {
+        "event_id": event_id,
+        "comments": [_serialize(c) for c in comments],
+        "total": len(comments),
+    }
 
 
 @router.post(
@@ -150,13 +104,9 @@ async def create_article_comment(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
-    article_uuid = _parse_uuid(article_id, "article")
-    await _load_commentable_article(db, article_uuid, current_user)
-
-    comment = Comment(content=payload.content, article_id=article_uuid, user_id=current_user.id)
-    db.add(comment)
-    await db.commit()
-    await db.refresh(comment)
+    comment = await comment_service.create_article_comment(
+        db, _parse_uuid(article_id, "article"), payload.content, current_user
+    )
     return {**_serialize(comment), "author": current_user.name}
 
 
@@ -166,17 +116,14 @@ async def get_article_comments(
     db: AsyncSession = Depends(get_db),
     current_user: Optional[User] = Depends(get_current_user_optional),
 ):
-    article_uuid = _parse_uuid(article_id, "article")
-    await _load_commentable_article(db, article_uuid, current_user)
-
-    result = await db.execute(
-        select(Comment)
-        .where(Comment.article_id == article_uuid)
-        .options(selectinload(Comment.user))
-        .order_by(Comment.created_at.asc())
+    comments = await comment_service.list_article_comments(
+        db, _parse_uuid(article_id, "article"), current_user
     )
-    comments = result.scalars().all()
-    return {"article_id": article_id, "comments": [_serialize(c) for c in comments], "total": len(comments)}
+    return {
+        "article_id": article_id,
+        "comments": [_serialize(c) for c in comments],
+        "total": len(comments),
+    }
 
 
 @router.put("/comments/{comment_id}", summary="Edit a comment (author only)")
@@ -186,17 +133,9 @@ async def update_comment(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
-    comment_uuid = _parse_uuid(comment_id, "comment")
-    comment = await db.get(Comment, comment_uuid)
-    if not comment:
-        raise HTTPException(status_code=404, detail="Comment not found")
-
-    if comment.user_id != current_user.id:
-        raise HTTPException(status_code=403, detail="You can only edit your own comments")
-
-    comment.content = payload.content
-    await db.commit()
-    await db.refresh(comment)
+    comment = await comment_service.update_comment(
+        db, _parse_uuid(comment_id, "comment"), payload.content, current_user
+    )
     return _serialize(comment)
 
 
@@ -206,15 +145,7 @@ async def delete_comment(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
-    comment_uuid = _parse_uuid(comment_id, "comment")
-    comment = await db.get(Comment, comment_uuid)
-    if not comment:
-        raise HTTPException(status_code=404, detail="Comment not found")
-
-    role = current_user.role.value if hasattr(current_user.role, "value") else current_user.role
-    if comment.user_id != current_user.id and role != UserRole.ADMIN.value:
-        raise HTTPException(status_code=403, detail="You can only delete your own comments")
-
-    await db.delete(comment)
-    await db.commit()
+    await comment_service.delete_comment(
+        db, _parse_uuid(comment_id, "comment"), current_user
+    )
     return None

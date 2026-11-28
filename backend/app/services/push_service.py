@@ -163,3 +163,83 @@ async def send_daily_briefings(db: AsyncSession) -> dict:
             users_notified += 1
 
     return {"users_notified": users_notified, "pushes_sent": pushes_sent}
+
+
+# ── Controller-facing operations ──────────────────────────────────────────────
+async def subscribe(
+    db: AsyncSession, user_id, endpoint: str, p256dh: str, auth: str
+) -> None:
+    """Register an endpoint, reassigning it when another account subscribes."""
+    existing = (
+        await db.execute(
+            select(PushSubscription).where(PushSubscription.endpoint == endpoint)
+        )
+    ).scalar_one_or_none()
+
+    if existing is None:
+        db.add(
+            PushSubscription(
+                user_id=user_id, endpoint=endpoint, p256dh=p256dh, auth=auth
+            )
+        )
+    else:
+        # Same endpoint re-subscribed (key rotation or account switch).
+        existing.user_id = user_id
+        existing.p256dh = p256dh
+        existing.auth = auth
+    await db.commit()
+
+
+async def unsubscribe(db: AsyncSession, user_id, endpoint: str) -> None:
+    """Delete the caller's subscription for an endpoint, if present."""
+    sub = (
+        await db.execute(
+            select(PushSubscription).where(
+                PushSubscription.endpoint == endpoint,
+                PushSubscription.user_id == user_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if sub is not None:
+        await db.delete(sub)
+        await db.commit()
+
+
+async def read_preferences(db: AsyncSession, user_id) -> PushPreference:
+    pref = await get_or_create_preferences(db, user_id)
+    await db.commit()
+    return pref
+
+
+async def update_preferences(
+    db: AsyncSession, user_id, values: dict
+) -> PushPreference:
+    pref = await get_or_create_preferences(db, user_id)
+    for field, value in values.items():
+        if value is not None:
+            setattr(pref, field, value)
+    await db.commit()
+    return pref
+
+
+async def send_test(db: AsyncSession, user_id) -> dict:
+    """Send an explicit test notification, temporarily bypassing the opt-in."""
+    if not is_configured():
+        raise PushNotConfigured("Web Push is not configured (missing VAPID keys).")
+
+    payload = {
+        "title": "GlobeLens test alert",
+        "body": "Push notifications are working on this device.",
+        "url": f"{settings.FRONTEND_URL}/",
+        "tag": "globe-lens-test",
+        "data": {},
+    }
+    pref = await get_or_create_preferences(db, user_id)
+    had = pref.breaking_news
+    pref.breaking_news = True
+    try:
+        return await notify_user(db, user_id, payload, "breaking_news")
+    finally:
+        if not had:
+            pref.breaking_news = False
+            await db.commit()

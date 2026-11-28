@@ -13,6 +13,9 @@ bookmarks table:
     DELETE /users/{user_id}/reading-lists/{list_id}/items/{item_id}
     PUT    /users/{user_id}/reading-lists/{list_id}/items/reorder
     GET    /users/{user_id}/reading-lists/{list_id}/export   (print-friendly HTML)
+
+Persistence and invariants live in ``app.services.reading_list_service``;
+this controller validates input and shapes the response.
 """
 import html
 import uuid
@@ -21,14 +24,13 @@ from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Path, status
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.controllers.auth_controller import get_current_user
 from app.controllers.user_controller import _parse_uuid, _require_self_or_admin
 from app.core.database import get_db
 from app.entities.models import Article, Event, ReadingList, ReadingListItem, User
+from app.services import reading_list_service
 
 router = APIRouter()
 
@@ -56,7 +58,7 @@ class ReorderRequest(BaseModel):
     item_ids: List[str]
 
 
-# ── Helpers ────────────────────────────────────────────────────────────────────
+# ── Response shaping ───────────────────────────────────────────────────────────
 def _serialize_list(rl: ReadingList, item_count: int) -> dict:
     return {
         "id": str(rl.id),
@@ -117,47 +119,13 @@ def _serialize_article_item(item: ReadingListItem, article: Optional[Article]) -
     }
 
 
-async def _get_list_or_404(
-    db: AsyncSession, user_uuid: uuid.UUID, list_id: uuid.UUID
-) -> ReadingList:
-    rl = await db.get(ReadingList, list_id)
-    if not rl or rl.user_id != user_uuid:
-        raise HTTPException(status_code=404, detail="Reading list not found")
-    return rl
-
-
 async def _serialize_items(db: AsyncSession, list_id: uuid.UUID) -> List[dict]:
-    """Load a list's items and hydrate their event/article target in two batched
-    queries rather than one lookup per row."""
-    items = (
-        await db.execute(
-            select(ReadingListItem)
-            .where(ReadingListItem.list_id == list_id)
-            .order_by(ReadingListItem.position.asc(), ReadingListItem.created_at.asc())
-        )
-    ).scalars().all()
-
-    if not items:
-        return []
-
-    event_ids = [i.event_id for i in items if i.event_id]
-    article_ids = [i.article_id for i in items if i.article_id]
-
-    events = {}
-    if event_ids:
-        rows = (await db.execute(select(Event).where(Event.id.in_(event_ids)))).scalars().all()
-        events = {e.id: e for e in rows}
-    articles = {}
-    if article_ids:
-        rows = (await db.execute(select(Article).where(Article.id.in_(article_ids)))).scalars().all()
-        articles = {a.id: a for a in rows}
-
     out: List[dict] = []
-    for item in items:
+    for item, target in await reading_list_service.hydrated_items(db, list_id):
         if item.event_id:
-            out.append(_serialize_event_item(item, events.get(item.event_id)))
+            out.append(_serialize_event_item(item, target))
         elif item.article_id:
-            out.append(_serialize_article_item(item, articles.get(item.article_id)))
+            out.append(_serialize_article_item(item, target))
     return out
 
 
@@ -170,24 +138,8 @@ async def list_reading_lists(
 ):
     user_uuid = _parse_uuid(user_id)
     _require_self_or_admin(current_user, user_uuid)
-
-    counts = dict(
-        (
-            await db.execute(
-                select(ReadingListItem.list_id, func.count(ReadingListItem.id))
-                .group_by(ReadingListItem.list_id)
-            )
-        ).all()
-    )
-    lists = (
-        await db.execute(
-            select(ReadingList)
-            .where(ReadingList.user_id == user_uuid)
-            .order_by(ReadingList.updated_at.desc().nullslast(), ReadingList.created_at.desc())
-        )
-    ).scalars().all()
-
-    return {"reading_lists": [_serialize_list(rl, counts.get(rl.id, 0)) for rl in lists]}
+    lists = await reading_list_service.list_lists(db, user_uuid)
+    return {"reading_lists": [_serialize_list(rl, count) for rl, count in lists]}
 
 
 @router.post(
@@ -203,30 +155,9 @@ async def create_reading_list(
 ):
     user_uuid = _parse_uuid(user_id)
     _require_self_or_admin(current_user, user_uuid)
-
-    name = payload.name.strip()
-    if not name:
-        raise HTTPException(status_code=400, detail="Name cannot be empty")
-
-    existing = await db.execute(
-        select(ReadingList).where(ReadingList.user_id == user_uuid, ReadingList.name == name)
+    rl = await reading_list_service.create_list(
+        db, user_uuid, payload.name, payload.description, payload.is_public
     )
-    if existing.scalars().first():
-        raise HTTPException(status_code=409, detail="A list with that name already exists")
-
-    rl = ReadingList(
-        user_id=user_uuid,
-        name=name,
-        description=payload.description,
-        is_public=payload.is_public,
-    )
-    db.add(rl)
-    try:
-        await db.commit()
-    except IntegrityError:
-        await db.rollback()
-        raise HTTPException(status_code=409, detail="A list with that name already exists")
-    await db.refresh(rl)
     # No items yet: creating a list and adding nothing is a valid empty list.
     return _serialize_list(rl, 0)
 
@@ -240,7 +171,7 @@ async def get_reading_list(
 ):
     user_uuid = _parse_uuid(user_id)
     list_uuid = _parse_uuid(list_id)
-    rl = await _get_list_or_404(db, user_uuid, list_uuid)
+    rl = await reading_list_service.get_list(db, user_uuid, list_uuid)
     # A public list is readable by any authenticated reader who knows its owner.
     if not rl.is_public:
         _require_self_or_admin(current_user, user_uuid)
@@ -259,38 +190,8 @@ async def update_reading_list(
 ):
     user_uuid = _parse_uuid(user_id)
     _require_self_or_admin(current_user, user_uuid)
-    rl = await _get_list_or_404(db, user_uuid, _parse_uuid(list_id))
-
-    if payload.name is not None:
-        name = payload.name.strip()
-        if not name:
-            raise HTTPException(status_code=400, detail="Name cannot be empty")
-        dup = await db.execute(
-            select(ReadingList).where(
-                ReadingList.user_id == user_uuid,
-                ReadingList.name == name,
-                ReadingList.id != rl.id,
-            )
-        )
-        if dup.scalars().first():
-            raise HTTPException(status_code=409, detail="A list with that name already exists")
-        rl.name = name
-    if payload.description is not None:
-        rl.description = payload.description
-    if payload.is_public is not None:
-        rl.is_public = payload.is_public
-
-    try:
-        await db.commit()
-    except IntegrityError:
-        await db.rollback()
-        raise HTTPException(status_code=409, detail="A list with that name already exists")
-    await db.refresh(rl)
-    count = (
-        await db.execute(
-            select(func.count(ReadingListItem.id)).where(ReadingListItem.list_id == rl.id)
-        )
-    ).scalar_one()
+    rl = await reading_list_service.get_list(db, user_uuid, _parse_uuid(list_id))
+    rl, count = await reading_list_service.update_list(db, rl, user_uuid, payload)
     return _serialize_list(rl, count)
 
 
@@ -307,9 +208,9 @@ async def delete_reading_list(
 ):
     user_uuid = _parse_uuid(user_id)
     _require_self_or_admin(current_user, user_uuid)
-    rl = await _get_list_or_404(db, user_uuid, _parse_uuid(list_id))
-    await db.delete(rl)
-    await db.commit()
+    await reading_list_service.delete_list(
+        db, await reading_list_service.get_list(db, user_uuid, _parse_uuid(list_id))
+    )
     return None
 
 
@@ -328,7 +229,7 @@ async def add_reading_list_item(
     user_uuid = _parse_uuid(user_id)
     _require_self_or_admin(current_user, user_uuid)
     list_uuid = _parse_uuid(list_id)
-    rl = await _get_list_or_404(db, user_uuid, list_uuid)
+    rl = await reading_list_service.get_list(db, user_uuid, list_uuid)
 
     has_event = payload.event_id is not None
     has_article = payload.article_id is not None
@@ -337,49 +238,16 @@ async def add_reading_list_item(
             status_code=400, detail="Provide exactly one of event_id or article_id"
         )
 
-    event_uuid = _parse_uuid(payload.event_id) if has_event else None
-    article_uuid = _parse_uuid(payload.article_id) if has_article else None
-
-    if event_uuid:
-        if not await db.get(Event, event_uuid):
-            raise HTTPException(status_code=404, detail="Event not found")
-        dup = await db.execute(
-            select(ReadingListItem).where(
-                ReadingListItem.list_id == list_uuid, ReadingListItem.event_id == event_uuid
-            )
-        )
-    else:
-        if not await db.get(Article, article_uuid):
-            raise HTTPException(status_code=404, detail="Article not found")
-        dup = await db.execute(
-            select(ReadingListItem).where(
-                ReadingListItem.list_id == list_uuid, ReadingListItem.article_id == article_uuid
-            )
-        )
-
-    existing = dup.scalars().first()
-    if existing:
-        # Idempotent: refetching and re-adding is a client retry, not an error.
-        return {"message": "Already in this list", "item_id": str(existing.id)}
-
-    next_pos = (
-        await db.execute(
-            select(func.coalesce(func.max(ReadingListItem.position), -1)).where(
-                ReadingListItem.list_id == list_uuid
-            )
-        )
-    ).scalar_one() + 1
-
-    item = ReadingListItem(
-        list_id=list_uuid,
-        event_id=event_uuid,
-        article_id=article_uuid,
-        position=next_pos,
-        note=payload.note,
+    created, item = await reading_list_service.add_item(
+        db,
+        list_uuid,
+        _parse_uuid(payload.event_id) if has_event else None,
+        _parse_uuid(payload.article_id) if has_article else None,
+        payload.note,
     )
-    db.add(item)
-    await db.commit()
-    await db.refresh(item)
+    if not created:
+        # Idempotent: refetching and re-adding is a client retry, not an error.
+        return {"message": "Already in this list", "item_id": str(item.id)}
     return {
         "message": "Added to list",
         "item_id": str(item.id),
@@ -403,13 +271,8 @@ async def remove_reading_list_item(
     user_uuid = _parse_uuid(user_id)
     _require_self_or_admin(current_user, user_uuid)
     list_uuid = _parse_uuid(list_id)
-    await _get_list_or_404(db, user_uuid, list_uuid)
-
-    item = await db.get(ReadingListItem, _parse_uuid(item_id))
-    if not item or item.list_id != list_uuid:
-        raise HTTPException(status_code=404, detail="Item not found")
-    await db.delete(item)
-    await db.commit()
+    await reading_list_service.get_list(db, user_uuid, list_uuid)
+    await reading_list_service.remove_item(db, list_uuid, _parse_uuid(item_id))
     return None
 
 
@@ -427,27 +290,9 @@ async def reorder_reading_list_items(
     user_uuid = _parse_uuid(user_id)
     _require_self_or_admin(current_user, user_uuid)
     list_uuid = _parse_uuid(list_id)
-    await _get_list_or_404(db, user_uuid, list_uuid)
-
+    await reading_list_service.get_list(db, user_uuid, list_uuid)
     item_uuids = [_parse_uuid(i) for i in payload.item_ids]
-    rows = (
-        await db.execute(
-            select(ReadingListItem).where(
-                ReadingListItem.list_id == list_uuid,
-                ReadingListItem.id.in_(item_uuids),
-            )
-        )
-    ).scalars().all()
-    by_id = {r.id: r for r in rows}
-
-    missing = [str(i) for i in item_uuids if i not in by_id]
-    if missing:
-        raise HTTPException(status_code=404, detail=f"Items not in list: {missing}")
-
-    for index, item_uuid in enumerate(item_uuids):
-        by_id[item_uuid].position = index
-
-    await db.commit()
+    await reading_list_service.reorder_items(db, list_uuid, item_uuids)
     return {"message": "Reordered", "count": len(item_uuids)}
 
 
@@ -464,7 +309,7 @@ async def export_reading_list(
 ):
     user_uuid = _parse_uuid(user_id)
     list_uuid = _parse_uuid(list_id)
-    rl = await _get_list_or_404(db, user_uuid, list_uuid)
+    rl = await reading_list_service.get_list(db, user_uuid, list_uuid)
     if not rl.is_public:
         _require_self_or_admin(current_user, user_uuid)
 
