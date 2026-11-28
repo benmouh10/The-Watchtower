@@ -108,7 +108,7 @@ All routes are under `/api/v1`. Implemented endpoints:
 | Area | Endpoints |
 |---|---|
 | Auth | `POST /auth/register` · `POST /auth/login` · `GET /auth/me` |
-| Events | `GET /events` · `GET /events/map` · `GET /events/{id}` |
+| Events | `GET /events` · `GET /events/map` · `GET /events/{id}` · `POST /events/{id}/follow` · `DELETE /events/{id}/follow` |
 | Search | `GET /search/query` · `GET /search/autocomplete` |
 | Fact-check | `POST /fact-check` · `GET /fact-check/{id}` · `GET /fact-check/users/{id}` |
 | Chatbot | `POST /chatbot` |
@@ -142,6 +142,46 @@ Read this before exposing the stack beyond localhost:
   historical matches that are indistinguishable from real output to API consumers.
 - **Token storage.** The frontend keeps the JWT in `localStorage` and a JS-writable cookie
   (no `HttpOnly`), and `middleware.ts` gates `/admin/*` on cookie *presence* only.
+
+## Audio narration (TTS)
+
+`GET /articles/{id}/audio` and `GET /events/{id}/audio` stream MP3 narration.
+Playback is account-only: a signed, short-lived token is minted by
+`GET /{resource}/{id}/audio/url` (`AUDIO_URL_TTL_SECONDS`, 600 s) so a browser
+media element can load audio without an `Authorization` header. Audio is cached
+in Redis by provider + voice + text hash.
+
+| `TTS_PROVIDER` | Credentials | Notes |
+|---|---|---|
+| `local` (default) | none | Kokoro-82M ONNX runs in the backend image; model and voice files are baked at build time under `/app/models/tts` and verified by SHA-256. Override `TTS_LOCAL_MODEL_PATH`/`TTS_LOCAL_VOICES_PATH` to swap builds. |
+| `openai` | `OPENAI_API_KEY` | OpenAI-compatible `/audio/speech`; `TTS_MODEL`/`TTS_VOICE` select model and voice. |
+| `grok` | `GROK_API_KEY` | Same speech shape as OpenAI. |
+| `gemini` | `GEMINI_API_KEY` | Generative Language TTS; uses Kore/24 kHz defaults unless overridden. |
+
+An unsupported provider, or one whose key/model files are missing, reports
+`configured: false` in `/health` and answers `501` on the audio routes rather
+than failing opaquely. Client-side config is never required: the browser only
+needs the signed URL.
+
+## Tests
+
+The hermetic suite runs in CI and against a local Python environment. In Docker
+(the same image that serves production), run:
+
+```bash
+docker compose exec -T backend python -m pytest tests/ -q
+```
+
+Locally, with the shared package installed:
+
+```bash
+pip install -r backend/requirements.txt -r backend/requirements-tts.txt
+pip install ./shared_core
+cd backend && python -m pytest tests/ -q
+```
+
+Redis availability has a dedicated recovery drill:
+[`docs/REDIS_RECOVERY.md`](docs/REDIS_RECOVERY.md).
 
 ## Threat Lens (innovation S5)
 
@@ -177,8 +217,11 @@ scores, so the model never needs real abuse samples.
 - **Block lifecycle.** The worker writes marker + feed entry + `blocked_ips` row
   (reason `anomalous_x{count}_risk_{r}`). Unblocking clears all of it; the feed entry
   survives as history.
-- **Identity pinning.** Under a reverse proxy the client is identified via
-  `X-Forwarded-For` when `RATE_LIMIT_TRUST_FORWARDED=true`, otherwise by socket peer.
+- **Identity pinning.** The client is identified by socket peer. `X-Forwarded-For`
+  is consulted only when `RATE_LIMIT_TRUST_FORWARDED=true` **and** that peer is in
+  `RATE_LIMIT_TRUSTED_PROXIES` (comma-separated IPs/CIDRs). The right-most
+  untrusted hop wins, so a spoofed left-most header cannot bypass a limit/block.
+  Rate limiting and Threat Lens share this one identity resolver.
 
 ### Admin self-serve
 
@@ -233,6 +276,8 @@ artifact appears on the volume (the system fails open by design).
 | `THREAT_LENS_RATE_WINDOW_SECONDS` | `60` | window over which `request_rate` is measured |
 | `THREAT_LENS_SKIP_PRIVATE_PEERS` | `true` | never 403 loopback/private-range identities (dev safety) |
 | `THREAT_SCORE_PORT` | `9000` | sidecar port (compose) |
+| `RATE_LIMIT_TRUST_FORWARDED` | `false` | allow `X-Forwarded-For` from a trusted proxy |
+| `RATE_LIMIT_TRUSTED_PROXIES` | empty | trusted proxy addresses/CIDRs; required when the flag above is on |
 
 > **Worker registration caveat.** `app/worker/celery_app.py` imports
 > `app.worker.threat_tasks` explicitly after `autodiscover_tasks(["app.worker"])` —

@@ -199,6 +199,9 @@ class User(Base):
     comments: Mapped[List["Comment"]]           = relationship("Comment", back_populates="user", passive_deletes=True)
     fact_check_requests: Mapped[List["FactCheckRequest"]] = relationship("FactCheckRequest", back_populates="user", passive_deletes=True)
     bookmarks: Mapped[List["Bookmark"]] = relationship("Bookmark", back_populates="user", passive_deletes=True)
+    followed_events: Mapped[List["EventFollow"]] = relationship(
+        "EventFollow", back_populates="user", passive_deletes=True
+    )
     # Deleting an author keeps their published articles; the FK is ON DELETE
     # SET NULL, so passive_deletes lets PostgreSQL detach them.
     authored_articles: Mapped[List["Article"]] = relationship("Article", back_populates="author", passive_deletes=True)
@@ -235,6 +238,9 @@ class Event(Base):
         passive_deletes=True,
     )
     comments: Mapped[List["Comment"]] = relationship("Comment", back_populates="event", passive_deletes=True)
+    followers: Mapped[List["EventFollow"]] = relationship(
+        "EventFollow", back_populates="event", passive_deletes=True
+    )
     contradictions: Mapped[List["EventContradiction"]] = relationship(
         "EventContradiction",
         back_populates="event",
@@ -400,6 +406,33 @@ class Bookmark(Base):
 
     user: Mapped["User"] = relationship("User", back_populates="bookmarks")
     event: Mapped["Event"] = relationship("Event")
+
+
+# ── Event follow ──────────────────────────────────────────────────────────────
+class EventFollow(Base):
+    """A user's subscription to one event.
+
+    One row per (user, event) pair: pressing "follow" twice is a no-op rather than
+    duplicating notifications. The rows are the durable store behind
+    ``POST /events/{id}/follow``; the existing ``followed_events`` push category
+    can later fan out updates to the users in this table.
+    """
+    __tablename__ = "event_follows"
+    __table_args__ = (
+        UniqueConstraint("user_id", "event_id", name="uq_event_follow_user_event"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    event_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("events.id", ondelete="CASCADE"), index=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    user: Mapped["User"] = relationship("User", back_populates="followed_events")
+    event: Mapped["Event"] = relationship("Event", back_populates="followers")
 
 
 # ── Reading List ──────────────────────────────────────────────────────────────

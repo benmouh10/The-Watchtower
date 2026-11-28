@@ -7,13 +7,13 @@ import asyncio
 
 from fastapi import FastAPI, Depends, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.database import engine, get_db
 from app.core.logging import configure_logging
+from app.schemas.health import HealthResponse, RootResponse
 from app.middleware.rate_limit import RateLimitMiddleware
 from app.middleware.security_headers import SecurityHeadersMiddleware
 from app.middleware.selective_gzip import SelectiveGZipMiddleware
@@ -184,7 +184,7 @@ else:
 
 
 # ── Health Check Endpoint ─────────────────────────────────────────────────────
-@app.get("/health", tags=["Health"], summary="Service health probe")
+@app.get("/health", response_model=HealthResponse, tags=["Health"], summary="Service health probe")
 async def health_check(db: AsyncSession = Depends(get_db)):
     """
     Docker and load-balancer health probe.
@@ -216,24 +216,38 @@ async def health_check(db: AsyncSession = Depends(get_db)):
     except Exception as exc:
         elasticsearch_status = f"error: {exc}"
 
+    # 4. Model artifacts. These are informational: Threat Lens fails open and
+    # narration is optional, so neither may turn the gateway "degraded".
+    try:
+        from app.services import threat_model_state
+        model_loaded = threat_model_state.model_loaded()
+    except Exception:
+        model_loaded = False
+    try:
+        from app.services.tts_service import tts_service
+        tts = {"provider": tts_service.provider, "configured": tts_service.configured}
+    except Exception:
+        tts = {"provider": settings.TTS_PROVIDER, "configured": False}
+
     overall_healthy = (
         db_status == "ok" and redis_status == "ok" and elasticsearch_status == "ok"
     )
 
-    return JSONResponse(
-        content={
-            "status": "healthy" if overall_healthy else "degraded",
-            "service": "GlobeLens AI Backend",
-            "version": "2.0.0",
-            "environment": settings.APP_ENV,
-            "database": db_status,
-            "redis": redis_status,
-            "elasticsearch": elasticsearch_status,
-        }
-    )
+    return {
+        "status": "healthy" if overall_healthy else "degraded",
+        "service": "GlobeLens AI Backend",
+        "version": "2.0.0",
+        "environment": settings.APP_ENV,
+        "database": db_status,
+        "redis": redis_status,
+        "elasticsearch": elasticsearch_status,
+        "model_loaded": model_loaded,
+        "model_path": settings.THREAT_LENS_MODEL_PATH,
+        "tts": tts,
+    }
 
 
-@app.get("/", tags=["Root"])
+@app.get("/", response_model=RootResponse, tags=["Root"])
 async def root():
     return {"message": "Welcome to GlobeLens AI API. Visit /docs for Swagger UI."}
 

@@ -17,6 +17,18 @@ from app.core.database import get_db
 from app.core.rbac import require_role
 from app.controllers.auth_controller import bearer, get_current_user, resolve_listener
 from app.entities.models import User, UserRole
+from app.schemas.audio import AudioUrlResponse
+from app.schemas.event import (
+    EventCard,
+    EventCountryResponse,
+    EventDetail,
+    EventFeedResponse,
+    EventFollowResponse,
+    EventListResponse,
+    EventMapResponse,
+    EventTopicResponse,
+    RelatedEventsResponse,
+)
 from app.services import event_service
 from app.services.illustration_service import illustration_payload
 from app.services.tts_service import tts_service  # noqa: F401  (configured on first use)
@@ -56,7 +68,7 @@ def _serialize(evt) -> dict:
     }
 
 
-@router.get("", summary="List all events (paginated)")
+@router.get("", response_model=EventListResponse, summary="List all events (paginated)")
 async def list_events(
     page: int = Query(1, ge=1),
     limit: int = Query(20, ge=1, le=100),
@@ -87,7 +99,7 @@ async def list_events(
     }
 
 
-@router.get("/trending", summary="Get trending events by importance score")
+@router.get("/trending", response_model=EventFeedResponse, summary="Get trending events by importance score")
 async def get_trending(
     limit: int = Query(20, ge=1, le=100),
     db: AsyncSession = Depends(get_db),
@@ -97,7 +109,7 @@ async def get_trending(
     return {"events": [_serialize(e) for e in events], "limit": limit}
 
 
-@router.get("/latest", summary="Get latest events ordered by creation date")
+@router.get("/latest", response_model=EventFeedResponse, summary="Get latest events ordered by creation date")
 async def get_latest(
     limit: int = Query(20, ge=1, le=100),
     db: AsyncSession = Depends(get_db),
@@ -106,13 +118,13 @@ async def get_latest(
     return {"events": [_serialize(e) for e in events], "limit": limit}
 
 
-@router.get("/map", summary="Get events with geolocation data for map view")
+@router.get("/map", response_model=EventMapResponse, summary="Get events with geolocation data for map view")
 async def get_map_events(db: AsyncSession = Depends(get_db)):
     """Return lat/lon + metadata for the map interface."""
     return {"events": [_serialize(evt) for evt in await event_service.map_events(db)]}
 
 
-@router.get("/country/{country}", summary="Filter events by country")
+@router.get("/country/{country}", response_model=EventCountryResponse, summary="Filter events by country")
 async def get_events_by_country(
     country: str = Path(..., description="Country name"),
     limit: int = Query(50, ge=1, le=200),
@@ -123,7 +135,7 @@ async def get_events_by_country(
     return {"country": country, "events": [_serialize(e) for e in events], "total": len(events)}
 
 
-@router.get("/topic/{topic}", summary="Filter events by topic")
+@router.get("/topic/{topic}", response_model=EventTopicResponse, summary="Filter events by topic")
 async def get_events_by_topic(
     topic: str = Path(...),
     limit: int = Query(50, ge=1, le=200),
@@ -134,7 +146,7 @@ async def get_events_by_topic(
     return {"topic": topic, "events": [_serialize(e) for e in events], "total": len(events)}
 
 
-@router.get("/{event_id}", summary="Get a single event by ID")
+@router.get("/{event_id}", response_model=EventDetail, summary="Get a single event by ID")
 async def get_event(
     event_id: str = Path(..., description="Event UUID"),
     db: AsyncSession = Depends(get_db),
@@ -197,7 +209,7 @@ async def get_event(
     }
 
 
-@router.get("/{event_id}/audio/url", summary="Mint a signed playback URL for an event briefing")
+@router.get("/{event_id}/audio/url", response_model=AudioUrlResponse, summary="Mint a signed playback URL for an event briefing")
 async def get_event_audio_url(
     event_id: str = Path(..., description="Event UUID"),
     db: AsyncSession = Depends(get_db),
@@ -239,7 +251,7 @@ async def get_event_audio(
     )
 
 
-@router.get("/{event_id}/related", summary="Get related events for timeline")
+@router.get("/{event_id}/related", response_model=RelatedEventsResponse, summary="Get related events for timeline")
 async def get_related_events(
     event_id: str = Path(..., description="Event UUID"),
     db: AsyncSession = Depends(get_db),
@@ -269,13 +281,35 @@ async def check_event_facts(
 
 @router.post(
     "/{event_id}/follow",
-    status_code=status.HTTP_501_NOT_IMPLEMENTED,
+    response_model=EventFollowResponse,
     summary="Follow / subscribe to an event",
 )
-async def follow_event(event_id: str = Path(...)):
-    """Honestly unimplemented: no subscription store exists behind this route."""
-    raise HTTPException(
-        status_code=status.HTTP_501_NOT_IMPLEMENTED,
-        detail="Event subscriptions are not implemented: there is no "
-               "subscription store or notification service.",
+async def follow_event(
+    event_id: str = Path(..., description="Event UUID"),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Idempotently subscribe the authenticated user to an event.
+
+    The subscription itself is persisted by the service; notifications reuse the
+    existing ``followed_events`` push category when an event is updated.
+    """
+    return await event_service.follow_event(
+        db, event_service._parse_uuid(event_id), current_user.id
+    )
+
+
+@router.delete(
+    "/{event_id}/follow",
+    response_model=EventFollowResponse,
+    summary="Unfollow an event",
+)
+async def unfollow_event(
+    event_id: str = Path(..., description="Event UUID"),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Remove the caller's subscription; 404 when they were not following."""
+    return await event_service.unfollow_event(
+        db, event_service._parse_uuid(event_id), current_user.id
     )

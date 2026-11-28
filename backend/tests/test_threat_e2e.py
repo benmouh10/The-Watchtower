@@ -35,6 +35,10 @@ def integrated_environment(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "THREAT_LENS_ENABLED", True)
     monkeypatch.setattr(settings, "THREAT_LENS_SKIP_PRIVATE_PEERS", True)
     monkeypatch.setattr(settings, "RATE_LIMIT_TRUST_FORWARDED", True)
+    # ASGITransport reports 127.0.0.1 as the socket peer: declare it as the
+    # proxy so the X-Forwarded-For chain below is honoured, exactly as it would
+    # be behind a real reverse proxy.
+    monkeypatch.setattr(settings, "RATE_LIMIT_TRUSTED_PROXIES", ["127.0.0.1"])
 
     # 2. Redis fake
     fake_redis = FakeRedis()

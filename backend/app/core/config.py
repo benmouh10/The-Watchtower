@@ -46,6 +46,10 @@ class Settings(BaseSettings):
     # get a tighter budget than authenticated accounts.
     RATE_LIMIT_GUEST: str = "30/minute"
     RATE_LIMIT_TRUST_FORWARDED: bool = False
+    # X-Forwarded-For is ignored unless the socket peer is one of these
+    # addresses/CIDRs. Empty by default: enabling TRUST_FORWARDED without
+    # naming the proxy would otherwise let any caller choose its own identity.
+    RATE_LIMIT_TRUSTED_PROXIES: List[str] = []
 
     # ── Threat Lens (S5 innovation — anomaly-based abuse defence) ──────────────
     # Catches traffic that a rate limiter cannot: credential stuffing that stays
@@ -390,6 +394,18 @@ class Settings(BaseSettings):
     # Seconds the push service should retain an undelivered message. Must be
     # non-zero: Windows Push Notification Service answers ttl=0 with 400.
     PUSH_TTL_SECONDS: int = 3600
+
+    @field_validator("RATE_LIMIT_TRUSTED_PROXIES", mode="before")
+    @classmethod
+    def parse_trusted_proxies(cls, v: Any) -> List[str]:
+        """Accept a JSON array or a comma-separated list from the environment."""
+        if isinstance(v, str):
+            text = v.strip()
+            if text.startswith("["):
+                import json
+                return json.loads(text)
+            return [entry.strip() for entry in text.split(",") if entry.strip()]
+        return v or []
 
     @field_validator("CORS_ORIGINS", mode="before")
     @classmethod

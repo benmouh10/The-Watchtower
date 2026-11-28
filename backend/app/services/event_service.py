@@ -1,4 +1,4 @@
-"""Data access and domain rules for event feeds and event audio.
+"""Data access and domain rules for event feeds, audio and subscriptions.
 
 Controllers parse path parameters and shape responses; every query, provider
 call and policy decision lives here.
@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core.config import settings
-from app.entities.models import Article, BiasLean, Event
+from app.entities.models import Article, BiasLean, Event, EventFollow
 from app.services import audio_signing
 
 
@@ -218,6 +218,59 @@ async def related_events(db: AsyncSession, event_uuid: uuid.UUID) -> list[Event]
     return list(rows)
 
 
+async def follow_event(db: AsyncSession, event_uuid: uuid.UUID, user_id) -> dict:
+    """Subscribe a user to an event, idempotently.
+
+    The unique (user_id, event_id) pair is enforced by the table as well as by
+    this read-before-write, so two concurrent presses cannot create duplicate
+    subscriptions. A missing event is a 404, never a silently stored orphan.
+    """
+    if not await event_exists(db, event_uuid):
+        raise HTTPException(status_code=404, detail="Event not found")
+
+    result = await db.execute(
+        select(EventFollow).where(
+            EventFollow.user_id == user_id,
+            EventFollow.event_id == event_uuid,
+        )
+    )
+    existing = result.scalar_one_or_none()
+    if existing is not None:
+        return {
+            "event_id": str(event_uuid),
+            "following": True,
+            "already_following": True,
+            "created_at": existing.created_at.isoformat() if existing.created_at else None,
+        }
+
+    row = EventFollow(user_id=user_id, event_id=event_uuid)
+    db.add(row)
+    await db.commit()
+    return {
+        "event_id": str(event_uuid),
+        "following": True,
+        "already_following": False,
+        "created_at": row.created_at.isoformat() if row.created_at else None,
+    }
+
+
+async def unfollow_event(db: AsyncSession, event_uuid: uuid.UUID, user_id) -> dict:
+    """Remove a subscription; a missing one is a 404, not a silent success."""
+    result = await db.execute(
+        select(EventFollow).where(
+            EventFollow.user_id == user_id,
+            EventFollow.event_id == event_uuid,
+        )
+    )
+    row = result.scalar_one_or_none()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Not following this event")
+
+    await db.delete(row)
+    await db.commit()
+    return {"event_id": str(event_uuid), "following": False, "already_following": False}
+
+
 async def analyze_facts(db: AsyncSession, event_uuid: uuid.UUID) -> dict:
     """Run the credibility LLM over the reconciled summary, if there is one."""
     event = await db.get(Event, event_uuid)
@@ -246,6 +299,8 @@ __all__ = [
     "mint_audio_url",
     "narration_source",
     "related_events",
+    "follow_event",
+    "unfollow_event",
     "analyze_facts",
     "_parse_uuid",
 ]

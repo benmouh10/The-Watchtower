@@ -8,7 +8,7 @@ from app.entities.models import BlockedIp, BlockSource
 
 
 def test_alembic_head_lands_on_new_revision():
-    """Verify that the Alembic head lands on the blocked_ips revision chained on e5f6a7b8c9d0."""
+    """Single head: event_follows → blocked_ips → push notifications chain."""
     ini_path = Path(__file__).resolve().parent.parent / "alembic.ini"
     cfg = Config(str(ini_path))
     cfg.set_main_option("script_location", str(ini_path.parent / "alembic"))
@@ -17,11 +17,16 @@ def test_alembic_head_lands_on_new_revision():
 
     assert len(heads) == 1, f"Expected single head, got: {heads}"
     head_rev = heads[0]
-    assert head_rev == "f6a7b8c9d0e1", f"Expected head f6a7b8c9d0e1, got {head_rev}"
+    assert head_rev == "a7b8c9d0e1f2", f"Expected head a7b8c9d0e1f2, got {head_rev}"
 
     revision = script.get_revision(head_rev)
-    assert revision.down_revision == "e5f6a7b8c9d0", (
-        f"Expected down_revision e5f6a7b8c9d0, got {revision.down_revision}"
+    assert revision.down_revision == "f6a7b8c9d0e1", (
+        f"Expected down_revision f6a7b8c9d0e1, got {revision.down_revision}"
+    )
+    blocked_ips = script.get_revision("f6a7b8c9d0e1")
+    assert blocked_ips.down_revision == "e5f6a7b8c9d0", (
+        f"Expected blocked_ips to chain from e5f6a7b8c9d0, "
+        f"got {blocked_ips.down_revision}"
     )
 
 

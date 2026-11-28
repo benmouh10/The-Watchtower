@@ -21,6 +21,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.controllers.auth_controller import get_current_user, get_current_user_optional
 from app.core.database import get_db
 from app.entities.models import Comment, User
+from app.schemas.comment import (
+    ArticleCommentsResponse,
+    CommentOut,
+    EventCommentsResponse,
+)
 from app.services import comment_service
 
 router = APIRouter()
@@ -63,6 +68,7 @@ def _serialize(comment: Comment) -> dict:
 
 @router.post(
     "/events/{event_id}/comments",
+    response_model=CommentOut,
     status_code=status.HTTP_201_CREATED,
     summary="Post a comment on an event"
 )
@@ -78,7 +84,7 @@ async def create_comment(
     return {**_serialize(comment), "author": current_user.name}
 
 
-@router.get("/events/{event_id}/comments", summary="Get all comments for an event")
+@router.get("/events/{event_id}/comments", response_model=EventCommentsResponse, summary="Get all comments for an event")
 async def get_event_comments(
     event_id: str = Path(...),
     db: AsyncSession = Depends(get_db)
@@ -95,6 +101,7 @@ async def get_event_comments(
 
 @router.post(
     "/articles/{article_id}/comments",
+    response_model=CommentOut,
     status_code=status.HTTP_201_CREATED,
     summary="Post a comment on a newsroom article"
 )
@@ -110,7 +117,7 @@ async def create_article_comment(
     return {**_serialize(comment), "author": current_user.name}
 
 
-@router.get("/articles/{article_id}/comments", summary="Get all comments for a newsroom article")
+@router.get("/articles/{article_id}/comments", response_model=ArticleCommentsResponse, summary="Get all comments for a newsroom article")
 async def get_article_comments(
     article_id: str = Path(...),
     db: AsyncSession = Depends(get_db),
@@ -126,7 +133,7 @@ async def get_article_comments(
     }
 
 
-@router.put("/comments/{comment_id}", summary="Edit a comment (author only)")
+@router.put("/comments/{comment_id}", response_model=CommentOut, summary="Edit a comment (author only)")
 async def update_comment(
     comment_id: str = Path(...),
     payload: CreateCommentRequest = ...,

@@ -33,6 +33,14 @@ from app.controllers.auth_controller import (
 )
 from app.core.database import get_db
 from app.entities.models import User
+from app.schemas.article import (
+    ArticleFeedResponse,
+    ArticleListResponse,
+    ArticleMessageResponse,
+    ArticleOut,
+)
+from app.schemas.audio import AudioUrlResponse
+from app.schemas.common import StatusResponse
 from app.services import article_service
 from app.services.illustration_service import illustration_payload
 from app.services.tts_service import (
@@ -164,7 +172,7 @@ async def _stream_narration(service, text: str, title: str):
 
 
 # ── Static paths first: /mine and /authored must not be captured by /{id} ──────
-@router.get("/mine", summary="List the articles authored by the caller")
+@router.get("/mine", response_model=ArticleListResponse, summary="List the articles authored by the caller")
 async def list_my_articles(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -175,7 +183,7 @@ async def list_my_articles(
     return {"articles": [_serialize(a) for a in articles]}
 
 
-@router.get("/authored", summary="List published newsroom articles (public)")
+@router.get("/authored", response_model=ArticleFeedResponse, summary="List published newsroom articles (public)")
 async def list_authored_articles(
     page: int = Query(1, ge=1),
     limit: int = Query(20, ge=1, le=100),
@@ -191,7 +199,7 @@ async def list_authored_articles(
     }
 
 
-@router.get("/{article_id}", summary="Get article by ID")
+@router.get("/{article_id}", response_model=ArticleOut, summary="Get article by ID")
 async def get_article(
     article_id: str = Path(...),
     db: AsyncSession = Depends(get_db),
@@ -204,7 +212,7 @@ async def get_article(
     return _serialize(article)
 
 
-@router.post("", status_code=status.HTTP_201_CREATED, summary="Write a new article (Journalist)")
+@router.post("", response_model=ArticleOut, status_code=status.HTTP_201_CREATED, summary="Write a new article (Journalist)")
 async def create_article(
     payload: CreateArticleRequest,
     db: AsyncSession = Depends(get_db),
@@ -230,7 +238,7 @@ async def create_article(
     return _serialize(article)
 
 
-@router.put("/{article_id}", summary="Update article content (Journalist/Admin)")
+@router.put("/{article_id}", response_model=ArticleMessageResponse, summary="Update article content (Journalist/Admin)")
 async def update_article(
     payload: UpdateArticleRequest,
     article_id: str = Path(...),
@@ -269,7 +277,7 @@ async def delete_article(
     return None
 
 
-@router.post("/{article_id}/publish", summary="Publish an authored article")
+@router.post("/{article_id}/publish", response_model=ArticleMessageResponse, summary="Publish an authored article")
 async def publish_article(
     article_id: str = Path(...),
     db: AsyncSession = Depends(get_db),
@@ -279,7 +287,7 @@ async def publish_article(
     return await _set_publication_status(article_id, True, db, current_user)
 
 
-@router.post("/{article_id}/unpublish", summary="Return an authored article to draft")
+@router.post("/{article_id}/unpublish", response_model=ArticleMessageResponse, summary="Return an authored article to draft")
 async def unpublish_article(
     article_id: str = Path(...),
     db: AsyncSession = Depends(get_db),
@@ -302,7 +310,7 @@ async def _set_publication_status(
     }
 
 
-@router.get("/{article_id}/audio/url", summary="Mint a signed playback URL for an article")
+@router.get("/{article_id}/audio/url", response_model=AudioUrlResponse, summary="Mint a signed playback URL for an article")
 async def get_article_audio_url(
     article_id: str = Path(...),
     db: AsyncSession = Depends(get_db),
@@ -341,7 +349,7 @@ async def get_article_audio(
     )
 
 
-@router.post("/sync", status_code=status.HTTP_202_ACCEPTED, summary="Trigger RSS & Playwright scraping sync pipeline (Admin)")
+@router.post("/sync", response_model=StatusResponse, status_code=status.HTTP_202_ACCEPTED, summary="Trigger RSS & Playwright scraping sync pipeline (Admin)")
 async def sync_articles(
     background_tasks: BackgroundTasks,
     current_user: User = Depends(get_current_user),

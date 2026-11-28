@@ -40,6 +40,12 @@ populated (or whose warm failed) recovers on a later call instead of locking the
 process into an unloaded state. If the artifact still cannot be loaded, scoring
 is skipped with `reason=model_unavailable` and traffic keeps flowing (fail-open).
 
+The gateway's own `GET /health` reports `model_loaded` and `model_path` from a
+cached, mtime-aware check of the same file. It is informational — a missing
+artifact never marks the gateway degraded — but it tells an operator immediately
+whether provisioning landed. The sidecar's `:9000/health` reports the live
+detector state used for scoring.
+
 The decision policy is **not** part of the artifact: the risk threshold and the
 sliding window are read from settings by the worker. Changing them never
 requires retraining.
@@ -53,6 +59,10 @@ python scripts/export_datasets.py          # datasets/threat_lens/*.csv
 # 2. Retrain deterministically (seed 7, ~4.5 s, CPU only)
 docker compose exec -T backend threat-lens-train --out /app/models/threat_lens.joblib
 ```
+
+CI provisions the same artifact from the committed seeded traffic before the
+backend test job (`python -m shared_core.training --out models/threat_lens.joblib`),
+so a fresh checkout never depends on a binary being committed in git.
 
 `train.csv` contains only normal traffic; mixing attacks into it would teach the
 detector that attacks are normal. The held-out files (`test_normal.csv`, generated

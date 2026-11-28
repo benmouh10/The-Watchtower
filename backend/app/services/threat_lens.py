@@ -21,6 +21,7 @@ from typing import Optional
 
 from starlette.requests import Request
 
+from app.core.client_identity import client_identity  # re-exported for callers/tests
 from app.core.config import settings
 from app.services.cache_service import cache_service
 from shared_core.features import shannon_entropy
@@ -61,16 +62,6 @@ BLOCKED_DETAIL = (
 def _header_blob(headers) -> str:
     """Flatten a Starlette Headers object into one string for entropy math."""
     return "\n".join(f"{name}:{headers[name]}" for name in dict(headers))
-
-
-def client_identity(request: Request) -> str:
-    """Same identity rules as the rate limiter: trust forwarded only when told."""
-    if settings.RATE_LIMIT_TRUST_FORWARDED:
-        forwarded = request.headers.get("x-forwarded-for")
-        if forwarded:
-            return forwarded.split(",")[0].strip() or "unknown"
-    client = request.client
-    return client.host if client and client.host else "unknown"
 
 
 def endpoint_sensitivity(path: str) -> float:

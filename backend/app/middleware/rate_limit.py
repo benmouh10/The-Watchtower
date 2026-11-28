@@ -20,6 +20,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
+from app.core.client_identity import client_identity
 from app.core.config import settings
 from app.services.cache_service import cache_service
 
@@ -108,14 +109,9 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
 
     @staticmethod
     def _client_identifier(request: Request) -> str:
-        # Only trust X-Forwarded-For when explicitly configured; otherwise a
-        # client could spoof the header to bypass the limit.
-        if settings.RATE_LIMIT_TRUST_FORWARDED:
-            forwarded = request.headers.get("x-forwarded-for")
-            if forwarded:
-                return forwarded.split(",")[0].strip() or "unknown"
-        client = request.client
-        return client.host if client and client.host else "unknown"
+        # Shared with Threat Lens so both systems key on the same identity.
+        # Trust rules (flag + trusted-peer allowlist) live in app.core.client_identity.
+        return client_identity(request)
 
     @staticmethod
     def _has_bearer(request: Request) -> bool:

@@ -47,6 +47,12 @@ jobs:
           pip install ../shared_core
           pip install ruff==0.6.9
 
+      # The trained artifact is intentionally outside git. Rebuild it from the
+      # seeded synthetic traffic so the health probe and model tests have the
+      # same contract in CI as a provisioned deployment (see backend/models/README.md).
+      - name: Provision Threat Lens artifact
+        run: python -m shared_core.training --out models/threat_lens.joblib
+
       # Informative only for now: the tree still carries pre-existing findings
       # (F401 unused imports, F601 repeated dict keys). Promote to blocking once
       # the backlog is cleared.

@@ -29,7 +29,7 @@ GUEST_ALLOWED = {
     ("GET", "/api/v1/events/topic/{topic}"),
     ("GET", "/api/v1/events/{event_id}"),
     ("GET", "/api/v1/events/{event_id}/related"),
-    ("POST", "/api/v1/events/{event_id}/follow"),
+    # Follow/unfollow are account actions backed by event_follows, not public.
     ("GET", "/api/v1/events/{event_id}/comments"),
     ("GET", "/api/v1/articles/authored"),
     ("GET", "/api/v1/articles/{article_id}"),
