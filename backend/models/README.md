@@ -1,0 +1,75 @@
+# Model artifacts
+
+This directory holds the serialized artifacts consumed at runtime. Artifacts are
+**mounted into the containers at `/app/models` through the `model_data` volume**;
+they are never trained or fitted on the request path.
+
+## `threat_lens.joblib`
+
+Unsupervised novelty detector for the Threat Lens pipeline.
+
+| Property | Value |
+|---|---|
+| Loader | `shared_core.model.AnomalyDetector` |
+| Payload keys | `forest`, `seed`, `train_decision` |
+| Estimator | `sklearn.ensemble.IsolationForest`, 200 trees |
+| Input contract | 15 `float64` features from `shared_core.features.extract_feature_vector()` |
+| Calibration | 6 000 training anomaly scores (`train_decision`) |
+| Seed | 7 |
+| Output | continuous calibrated risk in `[0, 1]` |
+
+### Loader contract
+
+```python
+from shared_core.model import AnomalyDetector
+
+detector = AnomalyDetector("/app/models/threat_lens.joblib").load()
+assert detector.is_loaded
+risk = detector.score_risk(feature_vector_15)   # float in [0, 1]
+```
+
+The path comes from `settings.THREAT_LENS_MODEL_PATH`
+(default `/app/models/threat_lens.joblib`). The Celery worker caches a single
+`AnomalyDetector` per process in `app.worker.threat_tasks._get_detector()`: the
+joblib is deserialized once on first use and reused for every telemetry task, so
+there is no per-request disk read or model fitting. Loading is intentionally
+lazy (rather than eager at process boot) so a container that starts before the
+volume is populated can recover on a later call. If the artifact cannot be
+loaded, scoring is skipped with `reason=model_unavailable` and traffic keeps
+flowing (fail-open).
+
+The decision policy is **not** part of the artifact: the risk threshold and the
+sliding window are read from settings by the worker. Changing them never
+requires retraining.
+
+### Reproducing the artifact offline
+
+```powershell
+# 1. Generate the two populations from the committed, seeded datasets
+python scripts/export_datasets.py          # datasets/threat_lens/*.csv
+
+# 2. Retrain deterministically (seed 7, ~4.5 s, CPU only)
+docker compose exec -T backend threat-lens-train --out /app/models/threat_lens.joblib
+```
+
+`train.csv` contains only normal traffic; mixing attacks into it would teach the
+detector that attacks are normal. The held-out files (`test_normal.csv`, generated
+with seed 99, and `test_attack.csv`) are used only for evaluation. SHA-256
+hashes of all four exports are pinned in `datasets/threat_lens/README.md`.
+
+Expected evaluation figures at threshold `0.90`:
+
+| Metric | Value |
+|---|---|
+| Recall | 0.917 |
+| False positive rate | 0.1005 |
+| Precision | 0.932 |
+| F1 | 0.924 |
+
+The binary file is not byte-stable across retrainings (scikit-learn pickle
+serialization of floating-point reductions is not deterministic), but with the
+same seed and hyperparameters the predictions agree to within `1e-16`. Do not
+use the joblib SHA-256 as a reproducibility check — use the dataset hashes and
+the metrics above.
+
+Artifact and loader are covered by `backend/tests/test_threat_model.py` (7 tests).
